@@ -6,6 +6,8 @@ analysis_runs    : execution metadata (traceability). Weight *names* only, never
 """
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import (
     Column, DateTime, Float, ForeignKey, Integer, MetaData, Numeric, String, Table, Text,
     TypeDecorator, UniqueConstraint, create_engine, event,
@@ -73,11 +75,16 @@ analysis_results = Table(
 )
 
 
-def make_engine(url: str) -> Engine:
+def make_engine(url: str, readonly: bool = False) -> Engine:
+    """readonly=True: every transaction of this engine is read-only (the UI / agent side).
+    On PostgreSQL this is a session default on top of the read-only role (ensure_readonly_role);
+    on SQLite, PRAGMA query_only."""
     kw = {"pool_pre_ping": True, "future": True}
     if url.startswith("sqlite"):
         kw["connect_args"] = {"check_same_thread": False, "timeout": 30}
     else:
+        if readonly:
+            kw["connect_args"] = {"options": "-c default_transaction_read_only=on"}
         # Small pool: the smallest Cloud SQL tier allows ~25 connections in total, shared
         # by Orthanc, the job server and every UI instance.
         kw.update(pool_size=3, max_overflow=2, pool_recycle=1800)
@@ -88,6 +95,8 @@ def make_engine(url: str) -> Engine:
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON")
             cur.execute("PRAGMA journal_mode=WAL")  # job server writes while the UI reads
+            if readonly:
+                cur.execute("PRAGMA query_only=ON")
             cur.close()
     return engine
 
@@ -113,3 +122,43 @@ def _add_missing_columns(engine: Engine) -> None:
                 if col.name not in existing and col.nullable:
                     ddl = col.type.compile(dialect=engine.dialect)
                     c.execute(text(f'ALTER TABLE {table.name} ADD COLUMN {col.name} {ddl}'))
+
+
+_ROLE_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+
+
+def tables_exist(engine: Engine) -> bool:
+    from sqlalchemy import inspect
+
+    insp = inspect(engine)
+    return all(insp.has_table(t.name) for t in metadata.sorted_tables)
+
+
+def ensure_readonly_role(engine: Engine, role: str, password: str) -> None:
+    """PostgreSQL: a login role that can only SELECT the result tables (for the UI / agent).
+
+    Run by the job server, which owns the tables. Created with SQL rather than the Cloud SQL
+    Admin API: Admin API users join cloudsqlsuperuser (CREATEROLE / CREATEDB), this one gets
+    no privileges beyond SELECT. Idempotent; the password is (re)set on every call.
+    """
+    from sqlalchemy import text
+
+    if engine.url.get_backend_name() != "postgresql":
+        return
+    # Utility statements (CREATE / ALTER ROLE) take no bind parameters: allow only a
+    # character set that needs no quoting at all.
+    if not _ROLE_RE.match(role):
+        raise ValueError("database_readonly_role は小文字英数字と _ のみ")
+    if not _SECRET_RE.match(password):
+        raise ValueError("database_readonly_password は英数字・_・- の 16〜128 文字")
+    tables = ", ".join(t.name for t in metadata.sorted_tables)
+    with engine.begin() as c:
+        if c.execute(text("SELECT current_user")).scalar() == role:
+            raise ValueError("database_readonly_role は書き込み用の DB ユーザーと別にしてください")
+        exists = c.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}).first()
+        attrs = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        c.execute(text(f"{'ALTER' if exists else 'CREATE'} ROLE {role} {attrs} PASSWORD '{password}'"))
+        c.execute(text(f"ALTER ROLE {role} SET default_transaction_read_only = on"))
+        c.execute(text(f"REVOKE ALL ON {tables} FROM {role}"))
+        c.execute(text(f"GRANT SELECT ON {tables} TO {role}"))

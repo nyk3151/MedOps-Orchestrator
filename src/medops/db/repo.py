@@ -13,7 +13,9 @@ import pandas as pd
 from sqlalchemy import Integer, func, insert, select, update
 from sqlalchemy.engine import Engine
 
-from medops.db.schema import analysis_results, analysis_runs, init_db, make_engine
+from medops.db.schema import (
+    analysis_results, analysis_runs, ensure_readonly_role, init_db, make_engine, tables_exist,
+)
 from medops.settings import Settings
 
 RESULT_COLUMNS = ["aorta_area_mm2", "aorta_dia_mm", "tl_area_mm2", "fl_area_mm2", "tl_ratio_pct"]
@@ -40,11 +42,30 @@ class Repository:
         self.engine = engine
 
     @classmethod
-    def from_settings(cls, settings: Settings, create: bool = True) -> "Repository":
-        engine = make_engine(settings.database_url)
+    def from_settings(cls, settings: Settings, create: bool = True,
+                      readonly: bool = False) -> "Repository":
+        """readonly=True for the UI and the agent tools: only the job server writes.
+
+        A read-only repository still creates the schema if it is missing (zero-config quick
+        start, where the UI may start before the job server). On PostgreSQL it does nothing
+        to an existing schema, so a SELECT-only role works once the job server has run.
+        """
+        if not readonly:
+            engine = make_engine(settings.database_url)
+            if create:
+                init_db(engine)
+                if settings.database_readonly_role:
+                    ensure_readonly_role(engine, settings.database_readonly_role,
+                                         settings.database_readonly_password)
+            return cls(engine)
         if create:
-            init_db(engine)
-        return cls(engine)
+            writer = make_engine(settings.database_url)
+            try:
+                if writer.url.get_backend_name() == "sqlite" or not tables_exist(writer):
+                    init_db(writer)
+            finally:
+                writer.dispose()
+        return cls(make_engine(settings.database_url, readonly=True))
 
     # ---------------------------------------------------------------- run lifecycle
 

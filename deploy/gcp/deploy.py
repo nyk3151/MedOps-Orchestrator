@@ -10,7 +10,8 @@ Layout (region asia-southeast1: Cloud Run GPU is not offered in asia-northeast1)
   Artifact Registry  medops               app image + GPU worker image
   GCS bucket         <project>-medops     models/ (allowlisted weights only), data/ (jobs, nifti)
   Cloud SQL          medops-pg            PostgreSQL 16: db "medops" (results), "orthanc" (PACS)
-  Secret Manager     medops-db-password, medops-database-url
+  Secret Manager     medops-db-password, medops-database-url (API only),
+                     medops-database-readonly-url (UI: SELECT-only role medops_ro)
   Cloud Run          medops-pacs          Orthanc + viewers, PostgreSQL storage, Orthanc login
                                           (viewer account read-only; only the API may write)
                      medops-api           job server (LIVE, engine_backend=cloudrun), IAM-only
@@ -48,6 +49,11 @@ SQL_INSTANCE = "medops-pg"
 SQL_USER = "medops"
 SECRET_PW = "medops-db-password"
 SECRET_URL = "medops-database-url"
+# The UI (Streamlit + Gemini agent) reads the DB as a SELECT-only role that the job server
+# provisions (medops.db.schema.ensure_readonly_role); the writer's URL never reaches the UI.
+SQL_RO_ROLE = "medops_ro"
+SECRET_RO_PW = "medops-db-readonly-password"
+SECRET_RO_URL = "medops-database-readonly-url"
 SECRET_UI_USERS = "medops-ui-users"
 SECRET_PACS_USERS = "medops-pacs-users"          # Orthanc accounts (Orthanc needs plaintext)
 SECRET_PACS_API_PW = "medops-pacs-api-password"  # the job server's own PACS account
@@ -267,6 +273,10 @@ class Deployer:
             self.call("POST", f"{base}/{name}:addVersion",
                       json={"payload": {"data": base64.b64encode(value.encode()).decode()}})
         readers = {SECRET_UI_USERS: [self.sa("medops-ui")],
+                   SECRET_RO_URL: [self.sa("medops-ui")],
+                   # write access to the DB stays with the job server (and PACS, same SA)
+                   SECRET_PW: [self.sa("medops-api")], SECRET_URL: [self.sa("medops-api")],
+                   SECRET_RO_PW: [self.sa("medops-api")],
                    # the PACS service runs as medops-api too
                    SECRET_PACS_USERS: [self.sa("medops-api")],
                    SECRET_PACS_API_PW: [self.sa("medops-api")]}.get(
@@ -286,6 +296,10 @@ class Deployer:
         url = (f"postgresql+psycopg://{SQL_USER}:{password}@/medops"
                f"?host=/cloudsql/{self.sql_conn}")
         self._put_secret(SECRET_URL, url)
+        ro_password = self._secret_value(SECRET_RO_PW) or secrets.token_urlsafe(24)
+        self._put_secret(SECRET_RO_PW, ro_password)
+        self._put_secret(SECRET_RO_URL, f"postgresql+psycopg://{SQL_RO_ROLE}:{ro_password}@/medops"
+                                        f"?host=/cloudsql/{self.sql_conn}")
         self.log("DB user + secrets in sync (values not printed)")
 
     def ui_account_step(self, out: Path, rotate: bool) -> None:
@@ -444,8 +458,10 @@ class Deployer:
             MEDOPS_AORTA_MODEL=f"{MOUNT}/models/Aorta_net_2",
             MEDOPS_TL_MODEL=f"{MOUNT}/models/Dissection_net",
             MEDOPS_MAX_LIVE_JOBS_PER_DAY=MAX_LIVE_JOBS_PER_DAY, MEDOPS_ORTHANC_USER=PACS_WRITER,
-            MEDOPS_ARTIFACT_BUCKET=self.bucket, MEDOPS_ARTIFACT_PREFIX="data")
+            MEDOPS_ARTIFACT_BUCKET=self.bucket, MEDOPS_ARTIFACT_PREFIX="data",
+            MEDOPS_DATABASE_READONLY_ROLE=SQL_RO_ROLE)
         env.append(self._secret_env("MEDOPS_DATABASE_URL", SECRET_URL))
+        env.append(self._secret_env("MEDOPS_DATABASE_READONLY_PASSWORD", SECRET_RO_PW))
         env.append(self._secret_env("MEDOPS_ORTHANC_PASSWORD", SECRET_PACS_API_PW))
         self._upsert("services", SVC_API, {
             "ingress": "INGRESS_TRAFFIC_ALL",
@@ -476,7 +492,7 @@ class Deployer:
             GOOGLE_CLOUD_PROJECT=self.project, GOOGLE_CLOUD_LOCATION=GEMINI_LOCATION,
             MEDOPS_PACS_MODE="live", MEDOPS_DATA_DIR="/tmp/medops-data",
             MEDOPS_PACS_VIEWER_URL=self._url(SVC_PACS))
-        env.append(self._secret_env("MEDOPS_DATABASE_URL", SECRET_URL))
+        env.append(self._secret_env("MEDOPS_DATABASE_URL", SECRET_RO_URL))
         env.append(self._secret_env("MEDOPS_UI_USERS", SECRET_UI_USERS))
         self._upsert("services", SVC_UI, {
             "ingress": "INGRESS_TRAFFIC_ALL",

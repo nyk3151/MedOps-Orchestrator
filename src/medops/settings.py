@@ -74,6 +74,10 @@ _SPEC: dict[str, tuple[str, Any]] = {
     "artifact_prefix": ("MEDOPS_ARTIFACT_PREFIX", "data"),
     # --- DB --- (default: local SQLite file, so the DB layer works without Docker)
     "database_url": ("MEDOPS_DATABASE_URL", None),
+    # PostgreSQL: SELECT-only login role the job server provisions for the UI / agent
+    # (the UI then connects with its own URL as this role). Unset = not provisioned.
+    "database_readonly_role": ("MEDOPS_DATABASE_READONLY_ROLE", None),
+    "database_readonly_password": ("MEDOPS_DATABASE_READONLY_PASSWORD", None),
     # --- LLM ---
     "llm_mode": ("MEDOPS_LLM_MODE", "mock"),      # mock | gemini
     "gcp_project": ("GOOGLE_CLOUD_PROJECT", None),
@@ -148,6 +152,8 @@ class Settings:
     artifact_bucket: Optional[str]
     artifact_prefix: str
     database_url: str
+    database_readonly_role: Optional[str]
+    database_readonly_password: Optional[str]
     llm_mode: str
     gcp_project: Optional[str]
     gcp_location: str
@@ -258,6 +264,8 @@ def load_settings(*, live: Optional[bool] = None) -> Settings:
         problems.append(f"pacs_mode は mock / live のいずれか（現在: {pacs_mode}）")
     if llm_mode not in {"mock", "gemini"}:
         problems.append(f"llm_mode は mock / gemini のいずれか（現在: {llm_mode}）")
+    if raw["database_readonly_role"] and not raw["database_readonly_password"]:
+        problems.append("database_readonly_role を使うには MEDOPS_DATABASE_READONLY_PASSWORD が必要です")
     if problems:
         raise SettingsError("settings", problems)
 
@@ -282,6 +290,8 @@ def load_settings(*, live: Optional[bool] = None) -> Settings:
         artifact_bucket=raw["artifact_bucket"],
         artifact_prefix=str(raw["artifact_prefix"]).strip("/"),
         database_url=str(database_url),
+        database_readonly_role=raw["database_readonly_role"],
+        database_readonly_password=raw["database_readonly_password"],
         llm_mode=llm_mode,
         gcp_project=raw["gcp_project"],
         gcp_location=str(raw["gcp_location"]),

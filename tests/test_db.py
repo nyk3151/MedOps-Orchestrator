@@ -129,3 +129,76 @@ def test_old_database_gets_new_columns(tmp_path):
     cols = {c["name"] for c in inspect(engine).get_columns("analysis_runs")}
     assert "engine_backend" in cols and "slicer_version" in cols
     engine.dispose()
+
+
+def test_readonly_repository_cannot_write(settings):
+    """The UI / agent side opens the DB read-only; only the job server writes."""
+    from sqlalchemy.exc import OperationalError
+
+    writer = Repository.from_settings(settings)
+    _run(writer, "c1", [_row("T8", 800.0)])
+    ro = Repository.from_settings(settings, readonly=True)
+    assert list(ro.latest_results()["case_id"]) == ["c1"]
+    with pytest.raises(OperationalError):
+        ro.update_run(ro.runs()["job_id"][0], status="error")
+    with pytest.raises(OperationalError):
+        with ro.engine.begin() as c:
+            c.execute(text("DELETE FROM analysis_results"))
+    assert len(writer.latest_results()) == 1
+    writer.engine.dispose()
+    ro.engine.dispose()
+
+
+def test_readonly_repository_creates_missing_schema(settings):
+    """Zero-config quick start: the UI may open the DB before the job server."""
+    ro = Repository.from_settings(settings, readonly=True)
+    assert ro.latest_results().empty and ro.signature()
+    ro.engine.dispose()
+
+
+def test_readonly_role_settings_need_a_password(monkeypatch):
+    from medops.settings import SettingsError, load_settings
+
+    monkeypatch.setenv("MEDOPS_DATABASE_READONLY_ROLE", "medops_ro")
+    with pytest.raises(SettingsError):
+        load_settings()
+
+
+@pytest.mark.skipif(not os.environ.get("MEDOPS_TEST_DATABASE_URL_ORIG"),
+                    reason="needs MEDOPS_TEST_DATABASE_URL (PostgreSQL)")
+def test_postgres_readonly_role(monkeypatch):
+    """The role the job server provisions for the UI can SELECT and nothing else."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import DBAPIError
+
+    from medops.settings import load_settings
+
+    url = os.environ["MEDOPS_TEST_DATABASE_URL_ORIG"]
+    role, password = "medops_ro_test", "Ro_" + uuid.uuid4().hex
+    monkeypatch.setenv("MEDOPS_DATABASE_URL", url)
+    monkeypatch.setenv("MEDOPS_DATABASE_READONLY_ROLE", role)
+    monkeypatch.setenv("MEDOPS_DATABASE_READONLY_PASSWORD", password)
+    writer = Repository.from_settings(load_settings())   # job server: schema + role
+    _run(writer, "c1", [_row("T8", 800.0)])
+
+    ro_url = make_url(url).set(username=role, password=password).render_as_string(hide_password=False)
+    monkeypatch.setenv("MEDOPS_DATABASE_URL", ro_url)
+    monkeypatch.delenv("MEDOPS_DATABASE_READONLY_ROLE")
+    ro = Repository.from_settings(load_settings(), readonly=True)   # UI
+    assert list(ro.latest_results()["case_id"]) == ["c1"]
+    for stmt in ("DELETE FROM analysis_results", "UPDATE analysis_results SET aorta_area_mm2 = 1",
+                 "SET TRANSACTION READ WRITE; UPDATE analysis_runs SET status = 'error'",
+                 "CREATE TABLE x (i int)", "DROP TABLE analysis_results"):
+        with pytest.raises(DBAPIError):
+            with ro.engine.begin() as c:
+                c.execute(text(stmt))
+    with pytest.raises(ValueError):    # never strip the writer's own privileges
+        from medops.db.schema import ensure_readonly_role
+        ensure_readonly_role(writer.engine, make_url(url).username, password)
+    assert len(writer.latest_results()) == 1
+    ro.engine.dispose()
+    metadata.drop_all(writer.engine)
+    with writer.engine.begin() as c:
+        c.execute(text(f"DROP OWNED BY {role}"))
+        c.execute(text(f"DROP ROLE {role}"))
+    writer.engine.dispose()

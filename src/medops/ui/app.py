@@ -23,7 +23,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from medops.agent.chat import get_agent
+from medops.agent import tools
+from medops.agent.chat import get_agent, started_message
 from medops.auth import check_login, load_users
 from medops.db.repo import STAT_METRICS, Repository
 from medops.gcp_auth import IdTokenAuth
@@ -54,7 +55,7 @@ def _settings():
 
 @st.cache_resource
 def _repo():
-    return Repository.from_settings(_settings())
+    return Repository.from_settings(_settings(), readonly=True)  # only the job server writes
 
 
 @st.cache_data(show_spinner=False)
@@ -350,6 +351,37 @@ def _analysis_view(res: dict) -> None:
                                mime="application/octet-stream", key=f"mrb-{job_id}")
 
 
+def _analysis_request(res: dict) -> None:
+    """Card for a request prepared by run_analysis. The model cannot start jobs: they are
+    queued only here, when the user presses the button (prompt-injection guard)."""
+    rid = res["request_id"]
+    handled = st.session_state.setdefault("handled_requests", {})
+    live = res.get("analysis_mode") == "LIVE"
+    est = f"約 {res['estimated_total_minutes']:g} 分（GPU で 1 件ずつ）" if live else "数秒（MOCK 解析）"
+    with st.container(border=True):
+        st.markdown(f"**解析依頼** — {', '.join(res['case_ids'])}（{len(res['case_ids'])} 件）"
+                    f"・レベル {' / '.join(res['levels'])}")
+        st.caption(f"解析エンジン: {res.get('analysis_mode')}・所要時間の目安: {est}")
+        if rid in handled:
+            st.caption(handled[rid])
+            return
+        run, cancel = st.columns(2)
+        if run.button("▶ 解析を実行", key=f"run-{rid}", type="primary", width="stretch"):
+            r = tools.start_confirmed_analysis(rid)
+            handled[rid] = "⚠️ 開始できませんでした" if "error" in r else "✅ 実行しました"
+            st.session_state.messages.append({"role": "assistant", "content": started_message(r)})
+            if "jobs" in r:
+                _agent().notify("ユーザーがボタンで解析を開始しました: " + ", ".join(
+                    f"{j['case_id']} (job_id {j['job_id']})" for j in r["jobs"] if "job_id" in j))
+            st.rerun()
+        if cancel.button("キャンセル", key=f"cancel-{rid}", width="stretch"):
+            tools.discard_analysis_request(rid)
+            handled[rid] = "キャンセルしました"
+            st.session_state.messages.append({"role": "assistant", "content": "解析は実行しませんでした。"})
+            _agent().notify("ユーザーは解析依頼をキャンセルしました（解析は実行していません）。")
+            st.rerun()
+
+
 def _render_tool_calls(calls: list[dict]) -> None:
     if not calls:
         return
@@ -362,6 +394,8 @@ def _render_tool_calls(calls: list[dict]) -> None:
         res = c["result"] if isinstance(c["result"], dict) else {}
         if c["tool"] == "show_analysis_view" and res.get("analysis_view"):
             _analysis_view(res)
+        if c["tool"] == "run_analysis" and res.get("status") == "awaiting_user_confirmation":
+            _analysis_request(res)
     for i, c in enumerate(calls):
         res = c["result"] if isinstance(c["result"], dict) else {}
         for j, link in enumerate(res.get("links", [])):

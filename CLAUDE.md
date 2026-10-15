@@ -247,6 +247,13 @@ PACS層・DB層・UI層と、それらを束ねるオーケストレーション
 - サービスアカウント鍵・審査用アカウントの平文はリポジトリ外（場所は CLAUDE.local.md）。
   パスをコードに書かない。ログにも出さない。
 - `case_id` は `^[A-Za-z0-9_-]+$` のみ許可（パス組み立てに使うためtraversal対策）
+- プロンプトインジェクション対策は「LLM が断る」ことに頼らず、LLM にできることを絞る:
+  - 削除・変更系のツールは作らない。UI とエージェントのツールは DB を読み取り専用で開く
+    （`Repository.from_settings(readonly=True)`）。クラウドでは SELECT 専用ロール `medops_ro` で接続し、
+    書き込み用 URL の Secret は API の SA だけが読める。
+  - `run_analysis` は依頼を作るだけ。ジョブ投入は UI のボタン（`tools.start_confirmed_analysis`、
+    **TOOLS に入れない**）からのみ。
+  - LLM の回答は `sanitize_reply()` で画像・リンク・URL を除去してから表示する。
 
 ## 用語
 

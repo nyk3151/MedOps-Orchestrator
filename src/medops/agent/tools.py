@@ -5,6 +5,11 @@ Rules (CLAUDE.md):
 - Return values are anonymized IDs, numbers, modality and study date only. No DICOM,
   images, names or other patient info (study date allowed: team decision 2026-10-12).
 - Errors are returned as {"error": ...} so the model can explain them instead of crashing.
+- Nothing here deletes or edits data, and the DB is opened read-only. The only action with
+  side effects, starting an analysis, is split in two: the model can only *prepare* it
+  (run_analysis); the jobs are queued when the user presses the button in the UI
+  (start_confirmed_analysis, not exposed to the model). A prompt injection can at most
+  put a card on screen.
 
 PACS and jobs go through the job-server API (it owns path resolution); results and
 statistics are read from the DB, which the dashboard reads as well.
@@ -16,6 +21,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional
 
@@ -29,6 +35,13 @@ from medops.settings import Settings, load_settings
 log = logging.getLogger("medops.agent")
 
 JST = timezone(timedelta(hours=9), "JST")  # dates the users speak in
+
+# Analysis requests prepared by run_analysis, waiting for the user's button press
+# (start_confirmed_analysis). Kept in the process: the UI session that shows the card
+# is the one that runs it (Cloud Run session affinity).
+REQUEST_TTL_S = 30 * 60
+_requests: dict[str, dict] = {}
+_requests_lock = threading.Lock()
 
 _settings: Optional[Settings] = None
 _repo: Optional[Repository] = None
@@ -66,7 +79,7 @@ def _s() -> Settings:
 def _db() -> Repository:
     global _repo
     if _repo is None:
-        _repo = Repository.from_settings(_s())
+        _repo = Repository.from_settings(_s(), readonly=True)  # the model never writes
     return _repo
 
 
@@ -302,36 +315,65 @@ def show_analysis_view(case_id: str, date: Optional[str] = None) -> dict:
 
 
 @recorded
-def run_analysis(case_ids: list[str], levels: Optional[list[str]] = None,
-                 user_confirmed: bool = False) -> dict:
-    """Queue aortic CT analysis jobs (PACS fetch -> segmentation/measurement -> DB registration).
+def run_analysis(case_ids: list[str], levels: Optional[list[str]] = None) -> dict:
+    """Prepare an aortic CT analysis request (PACS fetch -> segmentation/measurement -> DB
+    registration). This does NOT start anything: the request is shown to the user as a card
+    with a "解析を実行" button, and the jobs are queued only when the user presses it.
 
-    Jobs run one at a time on the GPU (about 13 minutes per case on real CT). You must first
-    tell the user how many cases and roughly how long it will take, and only call this with
-    user_confirmed=True after they explicitly agree.
+    Jobs run one at a time on the GPU (about 13 minutes per case on real CT).
 
     Args:
         case_ids: One or more anonymized case identifiers, e.g. ["002"].
         levels: Vertebral levels to measure, e.g. ["T8", "T12"]. Defaults to ["T8", "T12"].
-        user_confirmed: Must be True; set only after the user explicitly agreed to run.
     """
-    if not user_confirmed:
-        return {"error": "ユーザーの明示的な同意が必要です。件数と所要時間を伝えて確認してください。"}
     if isinstance(case_ids, str):
         case_ids = [case_ids]
-    levels = normalize_levels(levels)
-    engine = _engine_info()
-    per_case_min = engine["minutes_per_case"]
-    jobs = []
+    case_ids = list(dict.fromkeys(case_ids))
+    if not case_ids:
+        return {"error": "case_ids が空です。"}
     for cid in case_ids:
         validate_case_id(cid)
-        r = _call("POST", "/jobs", {"case_id": cid, "levels": levels})
+    levels = normalize_levels(levels)
+    engine = _engine_info()
+    request_id = uuid.uuid4().hex
+    with _requests_lock:
+        now = time.time()
+        for rid in [r for r, p in _requests.items() if now - p["at"] > REQUEST_TTL_S]:
+            del _requests[rid]
+        _requests[request_id] = {"case_ids": case_ids, "levels": levels, "at": now}
+    return {"status": "awaiting_user_confirmation", "request_id": request_id,
+            "analysis_mode": engine["analysis_mode"], "case_ids": case_ids, "levels": levels,
+            "estimated_total_minutes": round(engine["minutes_per_case"] * len(case_ids), 1),
+            "note": "解析はまだ開始していません。チャット欄の「解析を実行」ボタンを"
+                    "ユーザーが押すと開始します。"}
+
+
+def start_confirmed_analysis(request_id: str) -> dict:
+    """Queue the jobs of a prepared request. Called by the UI when the user presses the
+    button, never by the model: it is deliberately not in TOOLS. One-shot (a request
+    cannot be started twice) and expires after REQUEST_TTL_S."""
+    with _requests_lock:
+        req = _requests.pop(request_id, None)
+    if req is None or time.time() - req["at"] > REQUEST_TTL_S:
+        return {"error": "この解析依頼は期限切れか、すでに処理済みです。もう一度依頼してください。"}
+    engine = _engine_info()
+    jobs = []
+    for cid in req["case_ids"]:
+        r = _call("POST", "/jobs", {"case_id": cid, "levels": req["levels"]})
         jobs.append({"case_id": cid, **({"error": r["error"]} if "error" in r
                                         else {"job_id": r["job_id"], "queue_position": r["queue_position"]})})
     queued = [j for j in jobs if "job_id" in j]
-    return {"analysis_mode": engine["analysis_mode"], "levels": levels, "jobs": jobs,
-            "estimated_total_minutes": round(per_case_min * (len(queued) + (queued[0]["queue_position"] if queued else 0)), 1),
+    log.info("analysis request %s started by the user: %s", request_id,
+             json.dumps(jobs, ensure_ascii=False))
+    return {"analysis_mode": engine["analysis_mode"], "levels": req["levels"], "jobs": jobs,
+            "estimated_total_minutes": round(engine["minutes_per_case"] * (len(queued) + (queued[0]["queue_position"] if queued else 0)), 1),
             "note": "進捗は画面に自動表示されます。完了するとダッシュボードが自動更新されます。"}
+
+
+def discard_analysis_request(request_id: str) -> None:
+    """The user pressed "キャンセル" on the request card."""
+    with _requests_lock:
+        _requests.pop(request_id, None)
 
 
 @recorded
