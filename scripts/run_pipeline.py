@@ -114,9 +114,17 @@ try:
     result_path = out_dir / "results.json"
 
     import slicer
-    sys.path.insert(0, cfg["module_dir"])
-    from AorticPipeline import AorticPipelineLogic
-    log("module imported")
+    # Load AorticPipeline.py from module_dir explicitly. A plain `from AorticPipeline import`
+    # returns the copy Slicer already imported at startup when the module is also registered
+    # in Slicer's AdditionalPaths, silently ignoring module_dir.
+    import importlib.util
+    module_file = Path(cfg["module_dir"]) / "AorticPipeline.py"
+    spec = importlib.util.spec_from_file_location("medops_AorticPipeline", module_file)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    AorticPipelineLogic = module.AorticPipelineLogic
+    log(f"module imported: {module_file}")
 
     ctNode = slicer.util.loadVolume(cfg["input"])
     log(f"volume loaded: {ctNode.GetName()}")
