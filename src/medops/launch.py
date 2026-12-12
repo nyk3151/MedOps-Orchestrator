@@ -47,6 +47,7 @@ def main() -> int:
                 time.sleep(0.5)
         procs.append(subprocess.Popen([sys.executable, "-m", "streamlit", "run", str(APP),
                                        "--server.port", str(args.ui_port),
+                                       "--server.address", "127.0.0.1",
                                        "--server.headless", "true"]))
         print(f"\nMed-Ops Orchestrator: http://localhost:{args.ui_port}  (Ctrl+C to stop)\n", flush=True)
         while all(p.poll() is None for p in procs):
